@@ -8,12 +8,33 @@
  * chat model: the same corpus indexed with two embedders can be compared by
  * this number alone. Run it against two bots and diff the tables.
  *
- *   node tools/eval-retrieval.js http://<host>:<docsbot port> [--rank]
+ *   node tools/eval-retrieval.js http://<host>:<docsbot port> [--rank] [--console]
  *
  * --rank also prints the rank of the first matching source.
+ * --console adds the Flux Cloud console cases (CONSOLE_CASES), which need the
+ * bot to have a console knowledge pack. To test against the fixture pack,
+ * serve it and point a local rig's CONSOLE_KNOWLEDGE_URL at it:
+ *
+ *   node tools/eval-retrieval.js --serve-pack tools/fixtures/console-pack.json [--port 8787]
+ *   CONSOLE_KNOWLEDGE_URL=http://127.0.0.1:8787/knowledge/console.json node images/docsbot/server.js
+ *   node tools/eval-retrieval.js http://127.0.0.1:8080 --console --only "rental|invoice|top-up"
+ *
+ * Each line also shows the done line's `covered`, `bestCos` and `links`.
  */
+if (process.argv[2] === '--serve-pack') {
+  const fs = require('node:fs');
+  const file = process.argv[3];
+  const portArg = process.argv.indexOf('--port');
+  const port = Number(portArg >= 0 ? process.argv[portArg + 1] : 8787);
+  require('node:http').createServer((req, res) => {
+    if (req.url !== '/knowledge/console.json') { res.writeHead(404); return res.end(); }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(fs.readFileSync(file));
+  }).listen(port, '127.0.0.1', () => console.log(`serving ${file} at http://127.0.0.1:${port}/knowledge/console.json`));
+  return;
+}
 const HOST = process.argv[2];
-if (!HOST) { console.error('usage: node tools/eval-retrieval.js http://host:port'); process.exit(1); }
+if (!HOST) { console.error('usage: node tools/eval-retrieval.js http://host:port [--console] | --serve-pack <file>'); process.exit(1); }
 const base = HOST.startsWith('http') ? HOST : `http://${HOST}`;
 // --only <regex>: run the subset of questions whose text matches.
 const onlyArg = process.argv.indexOf('--only');
@@ -32,11 +53,20 @@ const CASES = [
   { q: 'How do I run a Flux node on ArcaneOS?', expect: /arcaneos/i },
   { q: 'What is Zelcore?', expect: /zelcore/i },
 ];
+// The console's knowledge pack (tier console). The expectations match the
+// fixture pack's titles, which follow the real console's menu labels. `page`
+// is sent as the /ask page hint.
+const CONSOLE_CASES = [
+  { q: 'How do I stop my GPU rental?', page: { route: '/compute/rentals', mode: 'customer', signedIn: true }, expect: /^console .*My rentals/i },
+  { q: 'Where can I download an invoice for my payment?', expect: /^console .*Invoices/i },
+  { q: 'How do I turn on automatic top-ups?', page: { route: '/balance' }, expect: /^console .*Balance/i },
+];
+if (process.argv.includes('--console')) CASES.push(...CONSOLE_CASES);
 
-async function sources(q) {
+async function sources(q, page) {
   const res = await fetch(`${base}/ask`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question: q }), signal: AbortSignal.timeout(300000),
+    body: JSON.stringify({ question: q, page }), signal: AbortSignal.timeout(300000),
   });
   if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 120)}`);
   const decoder = new TextDecoder();
@@ -50,7 +80,8 @@ async function sources(q) {
     const nl = buf.indexOf('\n');
     if (!first && nl >= 0) first = JSON.parse(buf.slice(0, nl));
   }
-  return (first && first.sources) || [];
+  const done = buf.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } }).find(l => l.done) || {};
+  return { srcs: (first && first.sources) || [], done };
 }
 
 (async () => {
@@ -60,10 +91,11 @@ async function sources(q) {
   for (const c of CASES.filter(c => !ONLY || ONLY.test(c.q))) {
     const t = Date.now();
     let srcs;
+    let done = {};
     // Public mode rate-limits to 6 questions per minute per IP; wait it out
     // rather than count a 429 as a miss.
     for (let attempt = 0; ; attempt += 1) {
-      try { srcs = await sources(c.q); break; } catch (err) {
+      try { ({ srcs, done } = await sources(c.q, c.page)); break; } catch (err) {
         if (/^429/.test(err.message) && attempt < 3) { await new Promise(r => { setTimeout(r, 61000); }); continue; }
         console.log(`  ERROR  ${c.q}  (${err.message})`); srcs = null; break;
       }
@@ -71,7 +103,9 @@ async function sources(q) {
     if (!srcs) continue;
     const rank = srcs.findIndex(s => c.expect.test(`${s.tier} ${s.source} ${s.heading || ''}`)) + 1;
     if (rank) { hits += 1; rankSum += rank; }
-    console.log(`  ${rank ? `HIT@${rank}` : 'MISS '}  ${c.q}  (${((Date.now() - t) / 1000).toFixed(1)}s)`);
+    const cov = (done.bestCos === undefined ? '' : `, covered ${done.covered} bestCos ${done.bestCos}`)
+      + (done.links && done.links.length ? `, links ${done.links.map(l => l.route).join(' ')}` : '');
+    console.log(`  ${rank ? `HIT@${rank}` : 'MISS '}  ${c.q}  (${((Date.now() - t) / 1000).toFixed(1)}s${cov})`);
     if (!rank) srcs.slice(0, 4).forEach(s => console.log(`          got ${s.tier.padEnd(10)} ${s.source.slice(0, 90)}`));
   }
   console.log(`\n${hits}/${CASES.filter(c => !ONLY || ONLY.test(c.q)).length} hit${hits ? `, mean rank of hits ${(rankSum / hits).toFixed(2)}` : ''}`);

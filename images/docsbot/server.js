@@ -15,6 +15,7 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const { liveContext, initTools } = require('./live.js');
 const { fetchLiveSources } = require('./sources.js');
+const { cleanPage, routeBoost, consoleLinks, cacheable } = require('./hints.js');
 
 const PORT = Number(process.env.PORT || 8080);
 const ENGINE = process.env.UPSTREAM || 'http://127.0.0.1:11434';
@@ -70,7 +71,10 @@ function rateLimited(ip) {
  */
 const CACHE_MAX = Number(process.env.CACHE_MAX || 500);
 const cache = new Map();
-const cacheKey = q => q.trim().toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ');
+// The console page the question was asked on is part of the key: the route
+// hint changes which console passages rank first, so "how do I cancel this?"
+// on /compute/rentals and on /balance are different questions.
+const cacheKey = (q, route = '') => `${q.trim().toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ')}${route ? `|${route}` : ''}`;
 // A rephrasing of an answered question ("how much RAM on nimbus" vs "NIMBUS
 // RAM limit?") is served from the cache too: entries keep the question
 // vector, and a new question within this cosine of one is the same question.
@@ -78,14 +82,14 @@ const cacheKey = q => q.trim().toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(
 // "How much RAM can an application use on a NIMBUS node?") missed at 0.96.
 // Near misses are logged so the threshold can be tuned from real traffic.
 const SEMANTIC_CACHE = Number(process.env.SEMANTIC_CACHE || 0.93);
-function cacheLookup(question, qvec) {
-  const exact = cache.get(cacheKey(question));
+function cacheLookup(question, qvec, route = '') {
+  const exact = cache.get(cacheKey(question, route));
   if (exact) return exact;
   if (!qvec || SEMANTIC_CACHE >= 1) return null;
   const qn = norm(qvec);
   let best = null; let bestSim = 0;
   for (const entry of cache.values()) {
-    if (!entry.vec) continue;
+    if (!entry.vec || (entry.route || '') !== route) continue;
     const sim = dot(qvec, entry.vec) / (qn * entry.mag || 1);
     if (sim > bestSim) { bestSim = sim; best = entry; }
   }
@@ -119,7 +123,7 @@ const INDEX_DOCS = (process.env.INDEX_DOCS || '').split(',').map(s => s.trim()).
  * endpoint, at docs it lost "which endpoint lists running apps" to them.
  */
 const TIER_WEIGHTS = {
-  facts: 1.35, reference: 1.3, help: 1.25, docs: 1.2, academy: 1.1, releases: 1.1, product: 1.05,
+  facts: 1.35, reference: 1.3, console: 1.3, help: 1.25, docs: 1.2, academy: 1.1, releases: 1.1, product: 1.05,
   'product-repo': 1.0, enterprise: 0.95, website: 0.85, whitepaper: 0.8, blog: 0.7,
 };
 // help: the help centre (sources.js). Written from the questions customers
@@ -129,7 +133,37 @@ const TIER_WEIGHTS = {
 // 8.24" and "what is the latest version". At 0.9 the API reference's "update to
 // the latest version" endpoints (1.3) beat them on exactly those questions; at
 // the academy's 1.1 they win those and still lose how-to questions to the docs.
+// console: the Flux Cloud console's knowledge pack (sources.js). The console is
+// now the main product surface, and the pack is generated from its own routes
+// and strings on every release, so it names the menus and buttons exactly as a
+// user sees them. 1.3, above help's 1.25: until the help centre's FluxCloud
+// and billing articles are rewritten for the new console they describe the old
+// UI, and where the two disagree the console is right. Level with the API
+// reference and below facts (1.35), which are generated from FluxOS source and
+// answer the numeric questions the pack does not cover.
 const weightOf = tier => TIER_WEIGHTS[tier] ?? 1.0;
+/**
+ * Whether retrieval found anything relevant: the best cosine between the
+ * question and any indexed chunk, before normalisation and tier weights (the
+ * hybrid score is normalised to the query's best hit, so it always looks
+ * confident). Measured with granite-embedding:278m over the 36,242-chunk
+ * corpus: 18 in-domain questions scored 0.725-0.911, 10 off-topic ones
+ * 0.602-0.750 (the 0.750 was "what stock should I buy today", which a crypto
+ * corpus half matches). Reported on the done line as `covered`, for the
+ * client to decide on a fallback; it does not change the answer.
+ */
+const COVERED_COS = Number(process.env.COVERED_COS || 0.72);
+/**
+ * The cosine a console chunk itself needs before its page is offered as a
+ * link on the done line (hints.js consoleLinks). Measured with
+ * granite-embedding:278m on the fixture pack (tools/fixtures/console-pack.json):
+ * for 10 console questions the right page scored 0.754-0.901; the next
+ * best other page for the same questions at most 0.661; for 10 questions
+ * the console does not answer (node tiers, wallets, Zelcore, trivia) the best
+ * console chunk at most 0.652. 0.72 sits in that gap, so it equals
+ * COVERED_COS but is tuned on its own.
+ */
+const LINK_COS = Number(process.env.LINK_COS || 0.72);
 /**
  * The whitepaper's 0.8 weight keeps it from winning how-to questions, but it
  * also kept it out of every answer: on 14 questions only the whitepaper
@@ -474,32 +508,48 @@ async function buildIndex() {
 }
 
 /**
- * The help centre and the release notes (sources.js), fetched and embedded
- * again every SOURCES_REFRESH_MS and swapped into the index. Entries carry the
- * source they came from (`live`), and each source is replaced on its own, so
- * one whose fetch failed keeps its previous copy rather than vanishing.
- * LIVE_SOURCES=0 turns it off.
+ * The help centre, the release notes and the console's knowledge pack
+ * (sources.js), fetched and embedded again every SOURCES_REFRESH_MS and
+ * swapped into the index. Entries carry the source they came from (`live`),
+ * and each source is replaced on its own, so one whose fetch failed keeps its
+ * previous copy rather than vanishing. LIVE_SOURCES=0 turns it off.
+ *
+ * Every source is embedded first and then all are swapped in at once, with the
+ * keyword statistics, in one synchronous step: a question never sees half a
+ * refresh. A chunk whose text is unchanged since the last fetch keeps its
+ * vector, so a quiet six hours costs no embedding at all. Cached answers are
+ * dropped after a swap, since the material they were written from may have
+ * changed (a console page renamed or removed).
  */
 const SOURCES_REFRESH_MS = Number(process.env.SOURCES_REFRESH_MS || 6 * 3600000);
 let liveRefreshing = false;
-async function refreshLiveSources() {
+async function refreshLiveSources(fetch_ = fetchLiveSources) {
   if (process.env.LIVE_SOURCES === '0' || liveRefreshing) return;
   liveRefreshing = true;
   try {
-    const fetched = await fetchLiveSources();
+    const fetched = await fetch_();
     const BATCH = Number(process.env.EMBED_BATCH || 96);
+    const swaps = [];
     for (const [kind, chunks] of Object.entries(fetched)) {
       if (!chunks || !chunks.length) continue;
+      const known = new Map(index.filter(e => e.live === kind).map(e => [e.text, e.vec]));
+      const todo = chunks.filter(c => !known.has(c.text));
       const vecs = [];
-      for (let i = 0; i < chunks.length; i += BATCH) vecs.push(...await embedBatch(chunks.slice(i, i + BATCH), i));
-      const fresh = chunks.map((c, j) => {
-        const v = Float32Array.from(vecs[j]);
+      for (let i = 0; i < todo.length; i += BATCH) vecs.push(...await embedBatch(todo.slice(i, i + BATCH), i));
+      todo.forEach((c, j) => known.set(c.text, Float32Array.from(vecs[j])));
+      const fresh = chunks.map((c) => {
+        const v = known.get(c.text);
         return { ...c, live: kind, vec: v, mag: norm(v), tf: termFreq(c.text), len: countTokens(c.text) };
       });
-      index = index.filter(e => e.live !== kind).concat(fresh);
-      console.log(`live sources: ${fresh.length} ${kind} chunks indexed`);
+      swaps.push([kind, fresh]);
+      console.log(`live sources: ${fresh.length} ${kind} chunks ready (${todo.length} embedded, ${fresh.length - todo.length} unchanged)`);
     }
-    buildKeywordStats();
+    if (swaps.length) {
+      const replaced = new Set(swaps.map(([kind]) => kind));
+      index = index.filter(e => !replaced.has(e.live)).concat(...swaps.map(([, fresh]) => fresh));
+      buildKeywordStats();
+      cache.clear();
+    }
   } catch (err) {
     console.log(`live sources: refresh failed (${err.message}); keeping the previous copy`);
   } finally {
@@ -556,7 +606,14 @@ function bm25(queryTerms, c) {
   return score;
 }
 
-function retrieve(queryVec, question) {
+/**
+ * `page` is the validated page hint (hints.js cleanPage): a console chunk whose
+ * route is the user's page, or a parent of it, has its score multiplied by
+ * routeBoost. The hint only reorders; it never enters the prompt. The result
+ * carries `bestCos`, the best raw cosine against the whole index (see
+ * COVERED_COS).
+ */
+function retrieve(queryVec, question, page = null) {
   const qm = norm(queryVec);
   const qTerms = tokenize(question);
   const scored = index.map(c => ({
@@ -569,13 +626,16 @@ function retrieve(queryVec, question) {
   // scores drown the embeddings entirely.
   const maxKw = Math.max(1e-9, ...scored.map(s => s.kw));
   const maxVec = Math.max(1e-9, ...scored.map(s => s.vec));
+  const pageRoute = page && page.route;
   const ranked = scored
     .map(s => {
       const raw = 0.6 * (s.vec / maxVec) + 0.4 * (s.kw / maxKw);
-      return { ...s.c, raw, score: raw * weightOf(s.c.tier) };
+      const boost = pageRoute && s.c.route ? routeBoost(s.c.route, pageRoute) : 1;
+      return { ...s.c, raw, cos: s.vec, score: raw * weightOf(s.c.tier) * boost };
     })
     .sort((a, b) => b.score - a.score);
   const top = ranked.slice(0, TOP_K);
+  top.bestCos = scored.length ? Math.max(0, maxVec) : 0;
   if (WHITEPAPER_SLOT > 0 && top.length && !top.some(h => h.tier === 'whitepaper')) {
     const wp = ranked.find(h => h.tier === 'whitepaper');
     if (wp && wp.raw >= WHITEPAPER_SLOT * top[top.length - 1].raw) top.push({ ...wp, slot: true });
@@ -660,11 +720,17 @@ function buildPrompt(question, hits, live, history = []) {
   const ctx = hits.map((h, i) => `[${i + 1}]\n${h.text}`).join('\n\n');
   // Invariant part first (instruction + pinned), variable part after: anything
   // before the first difference is a cache hit on the next request.
+  // Console paths: a passage from the console's knowledge pack starts with its
+  // page's path in parentheses ("My rentals (/compute/rentals)", sources.js
+  // consoleChunks), so the only paths the model can copy are pages that exist
+  // in the current pack. The console renders "(/path)" as a button after
+  // checking its own route list; any other link stays forbidden.
   return `You answer strictly from the DOCUMENTATION below. Cite the sources you used as [1], [2]. `
     + `Answer the question that was asked, concisely, in plain prose or as a numbered list of at most eight short steps (1., 2., ...). `
     + `Put citations like [1] at the end of a sentence; never use [1] as a step number. `
     + `State figures as the documentation gives them; do not explain how a figure is derived unless asked. `
-    + `Stop after the last sentence of the answer - no list of sources, no headings, no links, and do not mention "the documentation". `
+    + `When a step is done on a console page that the documentation shows with its path in parentheses, like (/compute/rentals), you may end that step with that path, written exactly as shown; at most one path per step, and never a path the documentation does not show. `
+    + `Stop after the last sentence of the answer - no list of sources, no headings, no other links, and do not mention "the documentation". `
     + `If the documentation does not contain the answer, reply exactly: "Not covered in the documentation." `
     + `Never guess and never use outside knowledge.\n\n`
     + (live ? `LIVE NETWORK STATUS (accurate as of now, prefer this over the documentation for current figures):\n${live}\n\n` : '')
@@ -692,13 +758,36 @@ function buildPrompt(question, hits, live, history = []) {
  *
  * Sources go first, so a client can render citations before the prose arrives.
  */
-async function answerStream(question, res, history = [], qvecIn = null) {
+/**
+ * Retrieval signals for the done line: `covered` (the best cosine reached
+ * COVERED_COS), `bestCos`, and `class` when one is already known (a live
+ * lookup answered it). No classifier runs just to fill `class`.
+ */
+function coverage(hits, live) {
+  const bestCos = Number((hits.bestCos || 0).toFixed(3));
+  return { covered: bestCos >= COVERED_COS, bestCos, ...(live ? { class: 'live' } : {}) };
+}
+
+/**
+ * Console pages for the client to render as buttons: `links: [{ route, title }]`,
+ * at most two, empty when nothing qualifies (or the pack is off). Any
+ * "(/path)" the model writes in the answer still reaches the client as text.
+ */
+const linksFor = (hits, page) => consoleLinks(hits, { pageRoute: page && page.route, minCos: LINK_COS, max: 2 });
+
+const sourceList = hits => hits.map((h, i) => ({
+  n: i + 1, source: h.source, heading: h.heading || undefined,
+  url: h.url || undefined, tier: h.tier || undefined, route: h.route || undefined,
+}));
+
+async function answerStream(question, res, history = [], qvecIn = null, page = null) {
   const qvec = qvecIn || (await embed([retrievalQuery(question, history)]))[0];
   // The question vector is already computed for retrieval, so routing to a live
   // lookup reuses it - the decision costs a few thousand multiplications, not a
   // second pass through the language model.
   const live = await liveContext(question, qvec);
-  const hits = retrieve(qvec, retrievalQuery(question, history));
+  const hits = retrieve(qvec, retrievalQuery(question, history), page);
+  const signals = { ...coverage(hits, live), links: linksFor(hits, page) };
   res.writeHead(200, {
     'Content-Type': 'application/x-ndjson',
     'Cache-Control': 'no-cache',
@@ -706,10 +795,7 @@ async function answerStream(question, res, history = [], qvecIn = null) {
   });
   res.write(`${JSON.stringify({
     live: live || undefined,
-    sources: hits.map((h, i) => ({
-      n: i + 1, source: h.source, heading: h.heading || undefined,
-      url: h.url || undefined, tier: h.tier || undefined,
-    })),
+    sources: sourceList(hits),
   })}\n`);
 
   // FDM cuts a connection after 25 s of silence (haproxy `timeout server
@@ -754,22 +840,26 @@ async function answerStream(question, res, history = [], qvecIn = null) {
         const finished = text.trim();
         // Live answers are deliberately not cached: a node count cached for an
         // hour is exactly the stale number this feature exists to avoid.
-        if (finished && !live) {
+        // Neither are refusals and "I don't know" answers (hints.js
+        // cacheable): the next live-source refresh may cover the question,
+        // and a cached refusal would go on refusing it.
+        if (!history.length && cacheable({ answer: finished, live })) {
           if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
-          if (!history.length) cache.set(cacheKey(question), { answer: finished, vec: Float32Array.from(qvec), mag: norm(qvec), sources: hits.map((h, i) => ({ n: i + 1, source: h.source, url: h.url || undefined, tier: h.tier || undefined })) });
+          const route = (page && page.route) || '';
+          cache.set(cacheKey(question, route), { answer: finished, route, vec: Float32Array.from(qvec), mag: norm(qvec), sources: sourceList(hits), ...signals });
         }
         clearInterval(heartbeat);
-        res.write(`${JSON.stringify({ done: true, answer: finished })}\n`);
+        res.write(`${JSON.stringify({ done: true, answer: finished, ...signals })}\n`);
       }
     }
   }
   res.end();
 }
 
-async function answer(question) {
+async function answer(question, page = null) {
   const [qvec] = await embed([question]);
   const live = await liveContext(question, qvec);
-  const hits = retrieve(qvec, question);
+  const hits = retrieve(qvec, question, page);
   const res = await fetch(`${ENGINE}/api/generate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -794,8 +884,10 @@ async function answer(question) {
     answer: (body.response || '').trim(),
     sources: hits.map((h, i) => ({
       n: i + 1, source: h.source, heading: h.heading || undefined, url: h.url || undefined,
-      tier: h.tier || undefined, score: Number(h.score.toFixed(3)),
+      tier: h.tier || undefined, route: h.route || undefined, score: Number(h.score.toFixed(3)),
     })),
+    ...coverage(hits, live),
+    links: linksFor(hits, page),
   };
 }
 
@@ -811,7 +903,7 @@ const readBody = req => new Promise(resolve => {
   let b = ''; req.on('data', d => { b += d; }); req.on('end', () => resolve(b));
 });
 
-http.createServer(async (req, res) => {
+const server = http.createServer(async (req, res) => {
   const send = (code, obj) => {
     res.writeHead(code, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(obj));
@@ -891,39 +983,43 @@ http.createServer(async (req, res) => {
         res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
         res.write(`${JSON.stringify({ sources: [], smalltalk: true })}\n`);
         res.write(`${JSON.stringify({ delta: small })}\n`);
-        res.write(`${JSON.stringify({ done: true, answer: small, smalltalk: true })}\n`);
+        res.write(`${JSON.stringify({ done: true, answer: small, smalltalk: true, class: 'smalltalk' })}\n`);
         return res.end();
       }
-      return send(200, { answer: small, sources: [], smalltalk: true });
+      return send(200, { answer: small, sources: [], smalltalk: true, class: 'smalltalk' });
     }
     if (limitByIp && rateLimited(ip)) return send(429, { error: `rate limit: ${RATE_PER_MIN} questions per minute` });
     const history = cleanHistory(body.history);
+    // Where in the console the question was asked: a retrieval hint, validated
+    // and otherwise dropped (hints.js cleanPage).
+    const page = req.url === '/v1/chat/completions' ? null : cleanPage(body.page);
     // The question is embedded here, once: the cache lookup needs the vector
     // and retrieval reuses it, so a miss costs nothing extra.
     let qvec = null;
     if (!history.length) {
       try { [qvec] = await embed([question]); } catch { qvec = null; }
     }
-    const cached = history.length ? null : cacheLookup(question, qvec);
+    const cached = history.length ? null : cacheLookup(question, qvec, (page && page.route) || '');
     if (cached) {
+      const signals = { covered: cached.covered, bestCos: cached.bestCos, ...(cached.class ? { class: cached.class } : {}), links: cached.links || [] };
       if (body.stream !== false && req.url !== '/v1/chat/completions') {
         res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
         res.write(`${JSON.stringify({ sources: cached.sources, cached: true })}\n`);
         res.write(`${JSON.stringify({ delta: cached.answer })}\n`);
-        res.write(`${JSON.stringify({ done: true, answer: cached.answer, cached: true })}\n`);
+        res.write(`${JSON.stringify({ done: true, answer: cached.answer, cached: true, ...signals })}\n`);
         return res.end();
       }
-      return send(200, { ...cached, cached: true });
+      return send(200, { answer: cached.answer, sources: cached.sources, ...signals, cached: true });
     }
 
     if (body.stream !== false && req.url !== '/v1/chat/completions') {
       // `return await`, not `return`: a returned promise's rejection escapes
       // the surrounding try/catch, and one "fetch failed" from the engine
       // then took the whole process down - and with it a two-hour index.
-      return await answerStream(question, res, history, qvec);
+      return await answerStream(question, res, history, qvec, page);
     }
 
-    const result = await answer(question);
+    const result = await answer(question, page);
     if (req.url === '/v1/chat/completions') {
       return send(200, {
         object: 'chat.completion',
@@ -936,7 +1032,7 @@ http.createServer(async (req, res) => {
   } catch (err) {
     return send(500, { error: err.message });
   }
-}).listen(PORT, () => console.log(`docsbot on :${PORT} -> ${ENGINE}`));
+});
 
 /**
  * Two error classes, and they need opposite handling.
@@ -957,7 +1053,7 @@ process.on('unhandledRejection', (err) => console.error(`unhandled rejection: ${
 
 const FATAL = /^(EIO|ENOENT|EACCES|EISDIR)\b/;
 
-(async function start() {
+async function start() {
   let corpusFailures = 0;
   for (;;) {
     try { await buildIndex(); return; } catch (err) {
@@ -976,4 +1072,21 @@ const FATAL = /^(EIO|ENOENT|EACCES|EISDIR)\b/;
       await new Promise(r => { setTimeout(r, 15000); });
     }
   }
-}());
+}
+
+if (require.main === module) {
+  server.listen(PORT, () => console.log(`docsbot on :${PORT} -> ${ENGINE}`));
+  start();
+} else {
+  // Required by the tests (server.test.js): nothing listens and nothing is
+  // indexed until they say so.
+  module.exports = {
+    server, retrieve, buildPrompt, answerStream, cacheLookup, cacheKey, cache, refreshLiveSources,
+    _test: {
+      entry: (c, vec) => { const v = Float32Array.from(vec); return { ...c, vec: v, mag: norm(v), tf: termFreq(c.text), len: countTokens(c.text) }; },
+      setIndex(entries) { index = entries; buildKeywordStats(); },
+      getIndex: () => index,
+      setReady(v) { ready = v; },
+    },
+  };
+}

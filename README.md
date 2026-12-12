@@ -584,8 +584,42 @@ latest version", not enough to crowd how-to questions.
 | `RELEASE_REPOS` | `FluxOS=RunOnFlux/flux,SSP Wallet=RunOnFlux/ssp-wallet,SSP Key=RunOnFlux/ssp-key` |
 | `ZELCORE_CHANGELOG` | the raw `changelog.md` on GitHub; empty skips it |
 | `RELEASES_PER_PRODUCT` | 5 |
+| `CONSOLE_KNOWLEDGE_URL` | `https://cloud.runonflux.com/knowledge/console.json`; empty turns it off |
+| `CONSOLE_MAX_BYTES` / `CONSOLE_MAX_DOCS` / `CONSOLE_DOC_CHARS` | 4 MiB / 800 / 8000 |
 
-Tests: `node --test images/docsbot/sources.test.js`.
+Tests: `node --test images/docsbot/*.test.js` (no engine or corpus needed).
+
+### Live source: the Flux Cloud console's knowledge pack
+
+The console (fluxcloud-web) publishes `/knowledge/console.json` with every
+release: its pages, how-to flows, API summary, legal summaries and FAQ, each as
+markdown with the console path it lives at. The docs bot fetches it like the
+help centre (after ready, then every 6 hours) at tier `console`, weight 1.3:
+above help's 1.25 while the help centre still describes the old console. The
+contract is `{ schema: 1, generatedAt, site, docs: [{ id, kind, title, route?,
+url, text }] }`. A pack with another schema is ignored with a log line (the
+previous copy stays), a doc without id, title, url or text is skipped, unknown
+kinds and extra fields are ignored. Each chunk starts `Title (/route)`.
+
+`/ask` also takes `page: { route, mode?, signedIn? }`, where the question was
+asked. The route must start with `/`, be at most 200 characters and carry no
+scheme; anything else is dropped, never refused. It is a retrieval hint only:
+console chunks for that page get x1.15, for a parent page x1.07
+(`ROUTE_BOOST`, `ROUTE_PREFIX_BOOST`). It never enters the prompt. The model may
+end a step with one console path, written as `(/compute/rentals)`, and only a
+path a retrieved passage shows; the console renders those as buttons after
+checking its own routes.
+
+The `done` line carries `covered` (the best cosine between the question and any
+chunk reached `COVERED_COS`, default 0.72), `bestCos`, and `class` when one is
+already known (`live`, `smalltalk`), and `links: [{ route, title }]`: up to two
+console pages (kind page or flow) from the retrieved passages whose own cosine
+reaches `LINK_COS` (default 0.72), one per route, never the page the user is on.
+The server picks them because fluxai:tiny-v9 does not write `(/path)` itself;
+any it does write still arrive in the text. Refusals and "I don't know" answers are not
+cached, and a live-source swap empties the answer cache. With the fixture pack:
+`node tools/eval-retrieval.js --serve-pack tools/fixtures/console-pack.json`,
+then `--console` against a rig whose `CONSOLE_KNOWLEDGE_URL` points at it.
 
 **Source text is kept verbatim, never summarised.** Having a model summarise the
 corpus first is tempting and wrong: a summary is a paraphrase, so it bakes that
@@ -696,6 +730,8 @@ Each tier therefore multiplies the hybrid score:
 |---|---|---|
 | `facts` | 1.35 | generated from source, cannot drift |
 | `reference` | 1.30 | FluxOS API reference, generated from the OpenAPI spec |
+| `console` | 1.30 | the Flux Cloud console's knowledge pack (live) |
+| `help` | 1.25 | the help centre (live) |
 | `docs` | 1.20 | current documentation |
 | `academy` | 1.10 | long-form articles |
 | `product` | 1.05 | deploy UI, product pages |

@@ -17,7 +17,12 @@
  * articles in each, and each article as Markdown. Release notes: GitHub
  * releases for the repositories in RELEASE_REPOS, and Zelcore's changelog,
  * which is where Zelcore writes its notes (its GitHub releases carry none).
+ * Console: the Flux Cloud console's knowledge pack (CONSOLE_KNOWLEDGE_URL), a
+ * JSON file the console publishes with every release: its pages, how-to flows,
+ * API summary and legal summaries, each with the console path it lives at.
  */
+const { cleanRoute } = require('./hints.js');
+
 const HELP_CENTRE = (process.env.HELP_CENTRE_URL || 'https://support.runonflux.io').replace(/\/$/, '');
 // "Product name=owner/repo", comma-separated.
 const RELEASE_REPOS = (process.env.RELEASE_REPOS ||
@@ -29,6 +34,17 @@ const ZELCORE_CHANGELOG = process.env.ZELCORE_CHANGELOG ??
   'https://raw.githubusercontent.com/zelcore-io/zelcore/master/changelog.md';
 const RELEASES_PER_PRODUCT = Number(process.env.RELEASES_PER_PRODUCT || 5);
 const MAX_SECTION = 1800; // characters; longer sections are split at paragraphs
+// The console's knowledge pack. Empty disables it.
+const CONSOLE_KNOWLEDGE_URL = process.env.CONSOLE_KNOWLEDGE_URL ?? 'https://cloud.runonflux.com/knowledge/console.json';
+// Defensive caps. The pack is ours, but it is fetched by every instance and
+// embedded on CPU: a generator bug that emitted every string ten times must
+// not cost an instance its memory or an hour of embedding. A pack over the
+// byte cap is refused whole (the previous copy stays); past the doc cap the
+// rest is dropped with a log line; a doc's text past the char cap is cut.
+const CONSOLE_MAX_BYTES = Number(process.env.CONSOLE_MAX_BYTES || 4 * 1024 * 1024);
+const CONSOLE_MAX_DOCS = Number(process.env.CONSOLE_MAX_DOCS || 800);
+const CONSOLE_DOC_CHARS = Number(process.env.CONSOLE_DOC_CHARS || 8000);
+const CONSOLE_KINDS = new Set(['page', 'flow', 'api', 'legal', 'mcp', 'faq']);
 
 async function getJson(url) {
   const res = await fetch(url, { headers: { accept: 'application/json', 'user-agent': 'flux-docsbot' }, signal: AbortSignal.timeout(20000) });
@@ -40,6 +56,24 @@ async function getText(url) {
   const res = await fetch(url, { headers: { 'user-agent': 'flux-docsbot' }, signal: AbortSignal.timeout(20000) });
   if (!res.ok) throw new Error(`${url} answered HTTP ${res.status}`);
   return res.text();
+}
+
+/**
+ * A body of at most `max` bytes, or an error. Checked as it streams, so an
+ * oversized file is abandoned at the cap instead of being buffered first.
+ */
+async function getTextCapped(url, max) {
+  const res = await fetch(url, { headers: { accept: 'application/json', 'user-agent': 'flux-docsbot' }, signal: AbortSignal.timeout(20000) });
+  if (!res.ok) throw new Error(`${url} answered HTTP ${res.status}`);
+  if (Number(res.headers.get('content-length') || 0) > max) throw new Error(`${url} is over ${max} bytes`);
+  const parts = [];
+  let size = 0;
+  for await (const piece of res.body) {
+    size += piece.length;
+    if (size > max) throw new Error(`${url} is over ${max} bytes`);
+    parts.push(piece);
+  }
+  return Buffer.concat(parts.map(p => Buffer.from(p))).toString('utf8');
 }
 
 /** Split long text at paragraph breaks so no piece passes `max` characters (one long paragraph stays whole). */
@@ -164,6 +198,100 @@ function zelcoreChunks(markdown, limit = RELEASES_PER_PRODUCT) {
   }));
 }
 
+/**
+ * Pack text is data, never instructions. It goes into the prompt only as a
+ * numbered passage under RETRIEVED DOCUMENTATION, like every other chunk; this
+ * also keeps it from imitating the prompt's own structure (a line starting
+ * "QUESTION:" is one of the generation's stop sequences) or carrying control
+ * characters.
+ */
+function packText(text) {
+  return String(text)
+    .replace(/\r/g, '')
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
+    .replace(/^[ \t]*(QUESTION|ANSWER|User|Assistant|System|CONVERSATION SO FAR|RETRIEVED DOCUMENTATION|CORE DOCUMENTATION|LIVE NETWORK STATUS)[ \t]*:/gim, '$1 -')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+const isHttpUrl = (u) => {
+  if (typeof u !== 'string') return false;
+  try { return ['http:', 'https:'].includes(new URL(u).protocol); } catch { return false; }
+};
+const nonEmpty = v => typeof v === 'string' && v.trim() !== '';
+
+/**
+ * The console's knowledge pack as chunks:
+ *   { schema: 1, generatedAt, site, docs: [{ id, kind, title, route?, url, text }] }
+ * Returns { chunks, docs, skipped }. Throws for a pack that cannot be used at
+ * all (not JSON, over the byte cap, a schema other than 1, no docs array, no
+ * usable doc), so the caller keeps its previous copy. A doc without id, title,
+ * url (http or https) or text is skipped, as is a repeated id. An unknown kind
+ * or an extra field is ignored, not fatal: the doc is kept, without a kind,
+ * so a pack from a newer console still indexes. A route that does not
+ * validate (hints.js cleanRoute) is dropped, the doc kept.
+ *
+ * Each chunk starts "Title (/route)", the form the prompt tells the model to
+ * use when it points the user at a console page, so the only paths it sees,
+ * and can copy, are the ones in the pack.
+ */
+function consoleChunks(raw, { maxBytes = CONSOLE_MAX_BYTES, maxDocs = CONSOLE_MAX_DOCS, docChars = CONSOLE_DOC_CHARS } = {}) {
+  const size = Buffer.byteLength(String(raw ?? ''), 'utf8');
+  if (size > maxBytes) throw new Error(`console pack is ${size} bytes, over the ${maxBytes} cap`);
+  let pack;
+  try { pack = JSON.parse(raw); } catch (err) { throw new Error(`console pack is not JSON (${err.message})`); }
+  if (!pack || typeof pack !== 'object') throw new Error('console pack is not an object');
+  if (pack.schema !== 1) throw new Error(`console pack schema ${JSON.stringify(pack.schema)} is not supported (want 1); ignoring it`);
+  if (!Array.isArray(pack.docs)) throw new Error('console pack has no docs array');
+  let siteHost = 'cloud.runonflux.com';
+  try { if (isHttpUrl(pack.site)) siteHost = new URL(pack.site).host; } catch { /* keep the default */ }
+
+  const seen = new Set();
+  const chunks = [];
+  let docs = 0;
+  let skipped = 0;
+  for (const d of pack.docs) {
+    if (docs >= maxDocs) { skipped += 1; continue; }
+    if (!d || typeof d !== 'object' || !nonEmpty(d.id) || !nonEmpty(d.title) || !isHttpUrl(d.url) || !nonEmpty(d.text) || seen.has(d.id)) {
+      skipped += 1;
+      continue;
+    }
+    seen.add(d.id);
+    docs += 1;
+    const title = packText(d.title).replace(/\s+/g, ' ').slice(0, 200);
+    const kind = CONSOLE_KINDS.has(d.kind) ? d.kind : undefined;
+    const route = cleanRoute(d.route) || undefined;
+    const body = packText(String(d.text).slice(0, docChars)).replace(/^# .*\n+/, '');
+    const label = `${title}${route ? ` (${route})` : ''}`;
+    for (const part of body.split(/\n(?=## )/)) {
+      const m = /^## (.*)\n?/.exec(part);
+      const section = m ? m[1].trim() : '';
+      const text = (m ? part.slice(m[0].length) : part).trim();
+      if (!text) continue;
+      for (const piece of splitLong(text)) {
+        chunks.push({
+          source: `${siteHost}/knowledge`,
+          heading: ['Flux Cloud console', title, section].filter(Boolean).join(' › '),
+          url: d.url,
+          tier: 'console',
+          route,
+          kind,
+          title,
+          docId: d.id.slice(0, 200),
+          text: `${label}${section ? ` - ${section}` : ''}\n${piece}`,
+        });
+      }
+    }
+  }
+  if (skipped) console.log(`live sources: console pack: ${skipped} doc(s) skipped (missing fields, repeated id or over the ${maxDocs} cap)`);
+  if (!chunks.length) throw new Error('console pack has no usable docs');
+  return { chunks, docs, skipped };
+}
+
+async function fetchConsole() {
+  return consoleChunks(await getTextCapped(CONSOLE_KNOWLEDGE_URL, CONSOLE_MAX_BYTES)).chunks;
+}
+
 async function fetchHelpCentre() {
   const api = `${HELP_CENTRE}/api/method/helpdesk.api.knowledge_base`;
   const categories = (await getJson(`${api}.get_categories`)).message || [];
@@ -201,15 +329,18 @@ async function fetchReleases() {
 }
 
 /**
- * Both sources. A source that fails comes back as null, so the caller can keep
+ * All sources. A source that fails comes back as null, so the caller can keep
  * its previous copy instead of dropping the help centre for six hours.
  */
 async function fetchLiveSources() {
-  const [help, releases] = await Promise.all([
+  const [help, releases, console_] = await Promise.all([
     fetchHelpCentre().catch((err) => { console.log(`live sources: help centre unavailable (${err.message})`); return null; }),
     fetchReleases().catch((err) => { console.log(`live sources: release notes unavailable (${err.message})`); return null; }),
+    CONSOLE_KNOWLEDGE_URL
+      ? fetchConsole().catch((err) => { console.log(`live sources: console pack unavailable (${err.message})`); return null; })
+      : null,
   ]);
-  return { help, releases };
+  return { help, releases, console: console_ };
 }
 
-module.exports = { fetchLiveSources, articleChunks, releaseChunks, zelcoreChunks, cleanReleaseBody, splitLong };
+module.exports = { fetchLiveSources, articleChunks, releaseChunks, zelcoreChunks, consoleChunks, cleanReleaseBody, splitLong, packText };

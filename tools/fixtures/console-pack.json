@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "generatedAt": "2026-12-12T00:00:00.000Z",
+  "site": "https://cloud.runonflux.com",
+  "_comment": "Test fixture for tools/eval-retrieval.js --console and images/docsbot/*.test.js. Not the real pack: wording is illustrative.",
+  "docs": [
+    {
+      "id": "page:/compute/rentals",
+      "kind": "page",
+      "title": "My rentals",
+      "route": "/compute/rentals",
+      "url": "https://cloud.runonflux.com/compute/rentals",
+      "text": "My rentals lists every GPU and server rental on your account, with its status, region, hourly price and time left.\n\n## Stop or cancel a rental\n\nOpen the rental and choose Stop. A stopped rental is no longer billed. Cancel ends the rental for good and releases the machine."
+    },
+    {
+      "id": "flow:rent-a-gpu",
+      "kind": "flow",
+      "title": "Rent a GPU",
+      "route": "/compute",
+      "url": "https://cloud.runonflux.com/compute",
+      "text": "1. Open Servers & GPUs.\n2. Pick a GPU model and a region.\n3. Choose an image and add an SSH key.\n4. Press Rent. The rental appears under My rentals."
+    },
+    {
+      "id": "page:/balance",
+      "kind": "page",
+      "title": "Balance",
+      "route": "/balance",
+      "url": "https://cloud.runonflux.com/balance",
+      "text": "Balance shows your credit and lets you top up by card or crypto.\n\n## Automatic top-ups\n\nTurn on Automatic top-ups to add credit when your balance falls below a threshold you choose."
+    },
+    {
+      "id": "page:/balance/invoices",
+      "kind": "page",
+      "title": "Invoices",
+      "route": "/balance/invoices",
+      "url": "https://cloud.runonflux.com/balance/invoices",
+      "text": "Invoices lists every payment with a downloadable PDF invoice. Add your company name and VAT number under Billing details before paying to have them printed on the invoice."
+    },
+    {
+      "id": "page:/developers",
+      "kind": "page",
+      "title": "API keys",
+      "route": "/developers",
+      "url": "https://cloud.runonflux.com/developers",
+      "text": "Create an API key under Developers. Give it a name, choose its scope (read or write) and an expiry. The key is shown once: copy it before closing the dialog."
+    },
+    {
+      "id": "legal:terms#cancellation",
+      "kind": "legal",
+      "title": "Terms of service: cancellation",
+      "url": "https://cloud.runonflux.com/legal/terms#cancellation",
+      "text": "You can stop a service at any time. Unused prepaid credit stays on your balance."
+    }
+  ]
+}
