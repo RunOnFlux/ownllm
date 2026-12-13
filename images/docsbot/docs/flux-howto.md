@@ -27,7 +27,7 @@ For an app that is already running, change the lists with an update (Manage → 
 Tiers (collateral / minimum hardware): Cumulus 1,000 FLUX, 2 cores/4 threads, 8 GB RAM, 220 GB SSD; Nimbus 12,500 FLUX, 4 cores/8 threads, 32 GB RAM, 440 GB SSD; Stratus 40,000 FLUX, 8 cores/16 threads, 64 GB RAM, 880 GB SSD. All need a public IP, 25/50/100 Mbit/s and ~97% uptime. Steps: lock the collateral in a wallet you control (Zelcore or SSP), install FluxOS on the server (ArcaneOS is the current recommended installation), start the node from the wallet. Smaller stakes can join through Titan Node staking (minimum 50 FLUX); managed-service providers run the server for you while you keep custody.
 
 ## What it costs <https://docs.runonflux.com/fluxcloud/cost-calculator>
-Application price = declared cpu, ram and hdd per component x instances x period; Flux Cloud shows the exact quote before you sign. Extras: static IP $0.40, enterprise $0.80 plus $0.40 per enterprise port. Prices are shown in USD and payable in FLUX; there is a cost calculator on the docs site.
+Application price = declared cpu, ram and hdd per component x instances x period, less the discounts for small apps and for paying several months at once; Flux Cloud shows the exact quote before you sign. The rates, extras, discounts and worked prices for common sizes are in the Pricing facts. Prices are shown in USD and payable in FLUX (5% off when paid in FLUX); there is a cost calculator on the docs site.
 
 ## Where things are <https://docs.runonflux.com/>
 Flux Cloud: https://cloud.runonflux.com - docs: https://docs.runonflux.com - node dashboard and rewards: https://cloud.runonflux.com/dashboards - API: https://api.runonflux.io - support: https://docs.runonflux.com/resources/socials

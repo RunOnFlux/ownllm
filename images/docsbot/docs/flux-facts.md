@@ -57,6 +57,14 @@ Applications are priced per month from the resources each component declares, in
 - $4.00 extra per month for an enterprise application (private images, secrets, targeting specific nodes)
 - $2.00 extra for a static IP, $2.00 per surcharged port
 - minimum $0.99 per month; the total is divided by 3, then multiplied by the number of instances
+- discounts (FluxOS appSpecHelpers.js), in this order: an app on 1 to 3 instances whose resources together are under 3 CPU cores, 6000 MB RAM and 150 GB SSD costs 20% less; under 7 cores, 29000 MB RAM and 370 GB SSD, 10% less. Paying for 3 months or more takes 3% off, 6 months or more 6%, 9 months or more 12%. Paying in FLUX takes 5% off the FLUX amount.
+
+What a new app costs, paid in USD, 3 instances (the usual), standard (not enterprise), as Flux Cloud quotes it:
+
+- 0.5 CPU core, 1 GB RAM, 10 GB SSD: about $1.18 per month; $12.42 for 12 months paid at once (about $1.03 a month)
+- 1 CPU core, 2 GB RAM, 10 GB SSD: about $2.16 per month; $22.81 for 12 months paid at once (about $1.90 a month)
+- 2 CPU cores, 4 GB RAM, 40 GB SSD: about $4.66 per month; $49.17 for 12 months paid at once (about $4.10 a month)
+- 4 CPU cores, 8 GB RAM, 100 GB SSD: about $10.80 per month; $114.05 for 12 months paid at once (about $9.50 a month)
 
 Worked example — 9.5 cores, 28000 MB RAM, 67 GB SSD, enterprise, 1 instance, one month:
 
@@ -73,4 +81,4 @@ Worked example — 9.5 cores, 28000 MB RAM, 67 GB SSD, enterprise, 1 instance, o
 
 Every application gets its own docker network. A component reaches another component of the same application at `flux<component>_<appname>` on its container port, with nothing published.
 
-_Generated 2026-11-24 from FluxOS config; regenerate when the source changes._
+_Generated 2026-12-13 from FluxOS config; regenerate when the source changes._
