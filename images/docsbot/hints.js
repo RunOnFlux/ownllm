@@ -69,15 +69,16 @@ const LINK_KINDS = new Set(['page', 'flow']);
  * (fluxai:tiny-v9 does not write "(/path)" even when told to). From the
  * retrieved hits: console chunks of kind page or flow that carry a route,
  * best score first, whose own cosine to the question is at least `minCos`,
- * one per route, at most `max`, never the page the user is already on, and
- * never a pattern route ("/apps/:name") that cannot be opened as is.
+ * one per route, at most `max`, never the page the user is already on, never
+ * a pattern route ("/apps/:name") that cannot be opened as is, and never a
+ * page open only to the team (audience "team", sources.js consoleChunks).
  */
 function consoleLinks(hits, { pageRoute = null, minCos, max = 2 } = {}) {
   const out = [];
   const seen = new Set();
   for (const h of [...hits].sort((a, b) => (b.score || 0) - (a.score || 0))) {
     if (out.length >= max) break;
-    if (h.tier !== 'console' || !h.route || !LINK_KINDS.has(h.kind) || h.route.includes(':')) continue;
+    if (h.tier !== 'console' || !h.route || !LINK_KINDS.has(h.kind) || h.route.includes(':') || h.audience === 'team') continue;
     if (!(h.cos >= minCos) || seen.has(h.route)) continue;
     if (pageRoute && sameRoute(h.route, pageRoute)) continue;
     seen.add(h.route);

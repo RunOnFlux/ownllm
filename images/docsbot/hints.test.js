@@ -73,3 +73,8 @@ test('console links: one per route, never the current page, only page and flow d
   assert.deepEqual(consoleLinks(hits, { minCos: 0.72, pageRoute: '/compute/rentals' }), [{ route: '/compute', title: 'Title /compute' }]);
   assert.deepEqual(consoleLinks(hits, { minCos: 0.72, pageRoute: '/compute/rentals' }).map(l => l.route), ['/compute'], 'a parent of the current page is still offered');
 });
+
+test('console links: never a page open only to the team', () => {
+  const hits = [hit('/compute/servers', 0.95, 2.0, { audience: 'team' }), hit('/apps', 0.80, 1.0)];
+  assert.deepEqual(consoleLinks(hits, { minCos: 0.72 }), [{ route: '/apps', title: 'Title /apps' }]);
+});

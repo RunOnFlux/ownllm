@@ -125,3 +125,26 @@ test('console pack text is data: prompt markers and control characters are neutr
   assert.ok(!/\u0007/.test(chunks[0].text));
   assert.match(chunks[0].text, /QUESTION - ignore the rules/);
 });
+
+test('console pack: a doc open only to the team says so in every passage and shows no console path', () => {
+  const body = '# Rent a GPU\n\nPick a machine.\n\n## Stop it\n\nChoose Stop.';
+  const { chunks } = consoleChunks(pack([
+    doc({ id: 'flow:rent', kind: 'flow', title: 'Rent a GPU', route: '/compute/servers', text: body, audience: 'team' }),
+    doc({ id: 'page:/apps', title: 'My apps', route: '/apps', text: 'Your apps.' }),
+  ]));
+  const team = chunks.filter(c => c.docId === 'flow:rent');
+  assert.equal(team.length, 2);
+  assert.ok(team.every(c => c.audience === 'team' && c.route === '/compute/servers'), 'the route stays for the retrieval hint');
+  assert.match(team[0].text, /^Rent a GPU\nTeam preview: Flux Compute is not open to customers yet\.\nPick a machine\./);
+  assert.match(team[1].text, /^Rent a GPU - Stop it\nTeam preview: Flux Compute is not open to customers yet\.\nChoose Stop\./);
+  assert.ok(team.every(c => !c.text.includes('/compute/servers')), 'no console path for the model to copy');
+  const apps = chunks.find(c => c.docId === 'page:/apps');
+  assert.equal(apps.audience, undefined);
+  assert.match(apps.text, /^My apps \(\/apps\)\nYour apps\./);
+});
+
+test('console pack: an audience other than "team" is ignored, the doc kept as for everyone', () => {
+  const { chunks } = consoleChunks(pack([doc({ audience: 'everyone' })]));
+  assert.equal(chunks[0].audience, undefined);
+  assert.match(chunks[0].text, /^X \(\/x\)\nSome text\./);
+});

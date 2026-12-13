@@ -730,6 +730,7 @@ function buildPrompt(question, hits, live, history = []) {
     + `Put citations like [1] at the end of a sentence; never use [1] as a step number. `
     + `State figures as the documentation gives them; do not explain how a figure is derived unless asked. `
     + `When a step is done on a console page that the documentation shows with its path in parentheses, like (/compute/rentals), you may end that step with that path, written exactly as shown; at most one path per step, and never a path the documentation does not show. `
+    + `A passage that starts "Team preview:" describes something not open to customers yet: if the question is about it, say it is not available yet and give no steps for it. `
     + `Stop after the last sentence of the answer - no list of sources, no headings, no other links, and do not mention "the documentation". `
     + `If the documentation does not contain the answer, reply exactly: "Not covered in the documentation." `
     + `Never guess and never use outside knowledge.\n\n`

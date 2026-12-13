@@ -45,6 +45,8 @@ const CONSOLE_MAX_BYTES = Number(process.env.CONSOLE_MAX_BYTES || 4 * 1024 * 102
 const CONSOLE_MAX_DOCS = Number(process.env.CONSOLE_MAX_DOCS || 800);
 const CONSOLE_DOC_CHARS = Number(process.env.CONSOLE_DOC_CHARS || 8000);
 const CONSOLE_KINDS = new Set(['page', 'flow', 'api', 'legal', 'mcp', 'faq']);
+// The first line of every passage of a doc marked audience "team" (server.js's prompt names it).
+const TEAM_NOTE = 'Team preview: Flux Compute is not open to customers yet.';
 
 async function getJson(url) {
   const res = await fetch(url, { headers: { accept: 'application/json', 'user-agent': 'flux-docsbot' }, signal: AbortSignal.timeout(20000) });
@@ -222,7 +224,7 @@ const nonEmpty = v => typeof v === 'string' && v.trim() !== '';
 
 /**
  * The console's knowledge pack as chunks:
- *   { schema: 1, generatedAt, site, docs: [{ id, kind, title, route?, url, text }] }
+ *   { schema: 1, generatedAt, site, docs: [{ id, kind, title, route?, url, text, audience? }] }
  * Returns { chunks, docs, skipped }. Throws for a pack that cannot be used at
  * all (not JSON, over the byte cap, a schema other than 1, no docs array, no
  * usable doc), so the caller keeps its previous copy. A doc without id, title,
@@ -262,7 +264,12 @@ function consoleChunks(raw, { maxBytes = CONSOLE_MAX_BYTES, maxDocs = CONSOLE_MA
     const kind = CONSOLE_KINDS.has(d.kind) ? d.kind : undefined;
     const route = cleanRoute(d.route) || undefined;
     const body = packText(String(d.text).slice(0, docChars)).replace(/^# .*\n+/, '');
-    const label = `${title}${route ? ` (${route})` : ''}`;
+    // A doc for something open only to the team (fluxcloud-web knowledge-pack.mjs withAudience: Flux Compute before
+    // it opens) says so in every passage and shows no console path, so the model tells people it is not available
+    // yet instead of walking them to a page they cannot use. The route stays on the chunk for the retrieval hint.
+    const team = d.audience === 'team';
+    const label = `${title}${route && !team ? ` (${route})` : ''}`;
+    const note = team ? `${TEAM_NOTE}\n` : '';
     for (const part of body.split(/\n(?=## )/)) {
       const m = /^## (.*)\n?/.exec(part);
       const section = m ? m[1].trim() : '';
@@ -278,7 +285,8 @@ function consoleChunks(raw, { maxBytes = CONSOLE_MAX_BYTES, maxDocs = CONSOLE_MA
           kind,
           title,
           docId: d.id.slice(0, 200),
-          text: `${label}${section ? ` - ${section}` : ''}\n${piece}`,
+          ...(team ? { audience: 'team' } : {}),
+          text: `${label}${section ? ` - ${section}` : ''}\n${note}${piece}`,
         });
       }
     }

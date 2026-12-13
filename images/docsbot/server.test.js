@@ -188,6 +188,7 @@ test('the prompt allows console paths only as the documentation shows them, and 
   const [instructions, rest] = prompt.split('RETRIEVED DOCUMENTATION:');
   assert.match(instructions, /written exactly as shown; at most one path per step, and never a path the documentation does not show/);
   assert.match(instructions, /no other links/);
+  assert.match(instructions, /starts "Team preview:" describes something not open to customers yet: if the question is about it, say it is not available yet and give no steps for it/);
   assert.ok(!instructions.includes('/compute/rentals)\n'), 'pack text is not in the instruction block');
   assert.match(rest, /\[1\]\nMy rentals \(\/compute\/rentals\)/);
 });
